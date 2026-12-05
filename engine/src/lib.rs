@@ -35,14 +35,15 @@ use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IClassFactory, 
 use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken, OpenThread,
     SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION};
-use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
+use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, w};
 
 /// This DLL, set when it is loaded: its frames are left out of the callers logged.
 static MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -162,6 +163,157 @@ fn take_speaker(parts: &mut Vec<Part>, speakers: i32) -> Option<i32> {
         parts.remove(index);
     }
     speaker.filter(|s| (0..speakers).contains(s))
+}
+
+// ---- Who says a line the game hides from the addon ----
+//
+// In a boss fight WoW hides each chat line's text and sender from addons (its chat messaging
+// lockdown); the addon can still join the hidden sender's name and text and hand them to a voice,
+// and they reach the engine as plain text. So the addon tells the engine, ahead of time and in
+// silent lines, which voice each group member speaks with (`spmap:` bookmarks), and in the fight
+// puts the hidden sender's name in a bookmark before the text (`spwho:`): the engine says the line
+// in that member's voice. Engines from before this ignore bookmarks and say the text in the
+// voice it was sent to.
+
+/// A group member as the addon described them: their voice (the token's name, "Spoken Players Orc
+/// Male"), its speaker, a pitch step in semitones, a volume (%, at most 100), or muted.
+#[derive(Clone)]
+struct Member {
+    voice: String,
+    speaker: i32,
+    pitch: i32,
+    volume: u32,
+    muted: bool,
+}
+
+/// The group the addon last described (`members`, by name in lower case: "name-realm"), and one
+/// being described over several lines (`pending`, of the map `serial`).
+#[derive(Default)]
+struct Group {
+    serial: String,
+    pending: HashMap<String, Member>,
+    members: HashMap<String, Member>,
+}
+
+fn group() -> &'static Mutex<Group> {
+    static GROUP: OnceLock<Mutex<Group>> = OnceLock::new();
+    GROUP.get_or_init(|| Mutex::new(Group::default()))
+}
+
+/// Takes a group map's part, `spmap:<serial>:<part>:<count>:<entries>`, each entry
+/// `<name>=<voice>,<speaker>,<pitch>,<volume>,<muted 0|1>` and separated by `;`. The last part
+/// replaces the group. True for any map part (the line is then not spoken).
+fn take_group(mark: &str) -> bool {
+    let Some(rest) = mark.strip_prefix("spmap:") else { return false };
+    let mut fields = rest.splitn(4, ':');
+    let (Some(serial), Some(part), Some(count), Some(entries)) = (fields.next(), fields.next(), fields.next(), fields.next())
+    else { return true };
+    let (Ok(part), Ok(count)) = (part.parse::<u32>(), count.parse::<u32>()) else { return true };
+    let Ok(mut group) = group().lock() else { return true };
+    if part <= 1 || group.serial != serial {
+        group.serial = serial.to_string();
+        group.pending.clear();
+    }
+    for entry in entries.split(';') {
+        let Some((name, about)) = entry.split_once('=') else { continue };
+        let fields: Vec<&str> = about.split(',').collect();
+        if fields.len() < 5 || name.trim().is_empty() {
+            continue;
+        }
+        group.pending.insert(name.trim().to_lowercase(), Member {
+            voice: fields[0].trim().to_string(),
+            speaker: fields[1].trim().parse().unwrap_or(0),
+            pitch: fields[2].trim().parse::<i32>().unwrap_or(0).clamp(-6, 6),
+            volume: fields[3].trim().parse::<u32>().unwrap_or(100).min(100),
+            muted: fields[4].trim() == "1",
+        });
+    }
+    if part >= count {
+        group.members = std::mem::take(&mut group.pending);
+        log::write(&format!("group map {serial}: {} member(s)", group.members.len()));
+    }
+    true
+}
+
+/// The member a hidden line's sender is: by their full name ("Name-Realm"), else by the name alone
+/// when only one member has it (chat may leave the realm off, the map may not).
+fn member(name: &str) -> Option<Member> {
+    let group = group().lock().ok()?;
+    let name = name.trim().to_lowercase();
+    if let Some(member) = group.members.get(&name) {
+        return Some(member.clone());
+    }
+    let short = name.split('-').next().unwrap_or(&name);
+    let mut alike = group.members.iter().filter(|(key, _)| key.split('-').next() == Some(short));
+    let (_, member) = alike.next()?;
+    if alike.next().is_some() {
+        return None;
+    }
+    Some(member.clone())
+}
+
+/// A voice's model folder and espeak data, by the voice's name, from the machine's voice tokens
+/// (HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\*: the name as the default value, ModelDir and
+/// DataDir); looked up once per name.
+fn voice_dirs(name: &str) -> Option<(String, String)> {
+    static FOUND: OnceLock<Mutex<HashMap<String, Option<(String, String)>>>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(dirs) = found.lock().ok()?.get(name) {
+        return dirs.clone();
+    }
+    let dirs = find_voice(name);
+    if dirs.is_none() {
+        log::write(&format!("no voice token named {name:?}"));
+    }
+    found.lock().ok()?.insert(name.to_string(), dirs.clone());
+    dirs
+}
+
+fn registry_string(key: HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
+    let subkey: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let value: Option<Vec<u16>> = value.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    let value_ptr = value.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let read = unsafe {
+        RegGetValueW(key, PCWSTR(subkey.as_ptr()), value_ptr, RRF_RT_REG_SZ, None,
+            Some(buffer.as_mut_ptr() as *mut c_void), Some(&mut size))
+    };
+    if read.is_err() {
+        return None;
+    }
+    let length = (size as usize / 2).saturating_sub(1).min(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..length]).trim_end_matches('\0').to_string())
+}
+
+fn find_voice(name: &str) -> Option<(String, String)> {
+    let mut tokens = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens"), None, KEY_READ, &mut tokens)
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let mut result = None;
+    for index in 0.. {
+        let mut buffer = [0u16; 256];
+        let mut length = buffer.len() as u32;
+        let listed = unsafe {
+            RegEnumKeyExW(tokens, index, Some(PWSTR(buffer.as_mut_ptr())), &mut length, None, None, None, None)
+        };
+        if listed.is_err() {
+            break;
+        }
+        let key = String::from_utf16_lossy(&buffer[..length as usize]);
+        if registry_string(tokens, &key, None).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            result = registry_string(tokens, &key, Some("ModelDir")).zip(registry_string(tokens, &key, Some("DataDir")));
+            break;
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(tokens);
+    }
+    result
 }
 
 /// One model's place in the cache: the model once loaded (None before, or after it was unloaded to
@@ -704,6 +856,8 @@ struct Run {
 enum Part {
     Say(Run),
     Silence(u32),
+    /// A bookmark's name: WoW's own ("Start", "End") and the addon's (`spmap:`, `spwho:`).
+    Mark(String),
 }
 
 /// The text fragments SAPI hands over (it has already parsed any XML tags into their state),
@@ -728,6 +882,9 @@ unsafe fn parts(mut fragment: *const SPVTEXTFRAG) -> Vec<Part> {
             }
         } else if action == SPVA_Silence {
             parts.push(Part::Silence(state.SilenceMSecs));
+        } else if action == SPVA_Bookmark && !frag.pTextStart.is_null() && frag.ulTextLen > 0 {
+            let units = unsafe { std::slice::from_raw_parts(frag.pTextStart.0, frag.ulTextLen as usize) };
+            parts.push(Part::Mark(String::from_utf16_lossy(units)));
         }
         fragment = frag.pNext;
     }
@@ -774,6 +931,47 @@ impl Engine_Impl {
         if let Some(speaker) = take_speaker(&mut parts, voice.model.speakers) {
             voice.speaker = speaker;
         }
+        // The addon's group map: kept, not said.
+        if parts.iter().any(|part| matches!(part, Part::Mark(mark) if take_group(mark))) {
+            return Ok(());
+        }
+        // A line whose sender the game hid from the addon: in that member's voice.
+        let who = parts.iter().find_map(|part| match part {
+            Part::Mark(mark) => mark.strip_prefix("spwho:").map(str::to_string),
+            _ => None,
+        });
+        if let Some(who) = who {
+            match member(&who) {
+                Some(member) if member.muted => return Ok(()),
+                Some(member) => {
+                    if !member.voice.eq_ignore_ascii_case(&voice.name) {
+                        let routed = voice_dirs(&member.voice).and_then(|(model_dir, data_dir)| {
+                            let model = load_model(&model_dir, &data_dir)?;
+                            Some(Voice { model, model_dir, data_dir, speaker: 0, name: member.voice.clone() })
+                        });
+                        // SAPI was told the sent voice's sample rate (GetOutputFormat): a model of
+                        // another rate would play too fast or too slow. (All are 22050 Hz today.)
+                        if let Some(routed) = routed.filter(|r| r.model.sample_rate == voice.model.sample_rate) {
+                            voice = routed;
+                        }
+                    }
+                    if (0..voice.model.speakers).contains(&member.speaker) {
+                        voice.speaker = member.speaker;
+                    }
+                    for part in parts.iter_mut() {
+                        if let Part::Say(run) = part {
+                            run.pitch += member.pitch;
+                            run.volume = run.volume * member.volume / 100;
+                        }
+                    }
+                }
+                None => {
+                    if log::enabled() {
+                        log::write("a hidden line's sender is not in the group map");
+                    }
+                }
+            }
+        }
         let base_rate = unsafe { site.GetRate() }.unwrap_or(0);
         let base_volume = unsafe { site.GetVolume() }.unwrap_or(100) as f32 / 100.0;
         // A line heard, for the usage record; not the addon's warm-up lines, which it says at volume 0.
@@ -796,6 +994,7 @@ impl Engine_Impl {
                         return Ok(());
                     }
                 }
+                Part::Mark(_) => {}
             }
         }
         Ok(())

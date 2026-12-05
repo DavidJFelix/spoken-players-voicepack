@@ -46,6 +46,17 @@ linked in statically, and the C runtime too, so it needs nothing beyond Windows.
 - **The speaker code.** A line that starts with `{sp:N}` is said by the model's speaker N instead of
   the token's `SpeakerId`; the code is taken out, and a speaker the model lacks is ignored. That is
   how the addon picks a character's voice: see "Why one voice per model".
+- **Lines whose sender WoW hides from the addon.** In a boss fight WoW hides each chat line's text
+  and sender from addons, but an addon may still join them into a line for a voice, and they reach
+  the engine as plain text. So the addon sends, ahead and silently (volume 0), a map of its group in
+  bookmarks: `<bookmark mark="spmap:<serial>:<part>:<count>:<name>=<voice>,<speaker>,<pitch>,<volume>,<muted>;..."/>`
+  (the voice by its token's name, pitch in semitones, volume in % up to 100, muted 0 or 1; the last
+  part replaces the map; such a line is not said), and puts a hidden sender's name in front of their
+  line: `<bookmark mark="spwho:Name-Realm"/>text`. The engine says that line in the member's voice,
+  speaker, pitch and volume (silence if muted), found by full name, else by the name alone when only
+  one member has it; anyone not in the map speaks with the voice the line was sent to. WoW says a
+  text it said before from memory, without the engine, so each map has its own serial. Engines from
+  before December 2026 ignore bookmarks and say such a line in that voice.
 
 ### The voices (registry)
 
