@@ -1,0 +1,125 @@
+# Builds SpokenPlayersVoicepack-Setup.exe as README.md says to (engine, signature, installer) and keeps
+# it as the run's artifact. A tag named v... also publishes it as that tag's GitHub release.
+#
+# Every run signs the engine with a certificate made on the runner for that run, its private key
+# deleted straight after (engine\tools\Sign-Engine.ps1): the setup trusts that certificate on the PCs
+# it installs on, as one built and signed by hand does.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  setup:
+    name: Windows setup
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # Windows PowerShell 5, which the repository's scripts are written for.
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        id: rust
+        run: |
+          rustup show active-toolchain
+          "version=$(rustc --version)" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache the engine's dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            engine/target
+          key: engine-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/.cargo/config.toml') }}
+
+      # README, 1. The first build downloads sherpa-onnx's prebuilt static libraries.
+      - name: Build the engine
+        working-directory: engine
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target\release\spoken_voice.dll dist\
+
+      # README, 2. The runner is an administrator, as Sign-Engine.ps1 needs.
+      - name: Sign the engine
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File engine\tools\Sign-Engine.ps1
+
+      # The setup's script needs 6.6 or newer; the version is named so that a build can be repeated.
+      - name: Install Inno Setup
+        run: |
+          choco install innosetup --version=6.7.1 --no-progress --yes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # README, 3. A tag such as v2026.12.5 gives the setup that version; any other build has its
+      # date and time, as Build-Installer.ps1 names it.
+      - name: Build the installer
+        run: |
+          $arguments = @()
+          if ($env:GITHUB_REF -match '^refs/tags/v(\d+(\.\d+){1,3})$') { $arguments += '-Version', $Matches[1] }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\Build-Installer.ps1 @arguments
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Summary
+        run: |
+          $setup = Get-Item out\SpokenPlayersVoicepack-Setup.exe
+          $signer = (Get-AuthenticodeSignature engine\dist\spoken_voice.dll).SignerCertificate
+          @(
+              '| | |'
+              '|---|---|'
+              "| Setup | ``$($setup.Name)``, version $($setup.VersionInfo.ProductVersion.Trim()), $([Math]::Round($setup.Length / 1MB, 1)) MB |"
+              "| SHA-256 | ``$((Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower())`` |"
+              "| Engine signed by | $($signer.Subject), thumbprint ``$($signer.Thumbprint)`` |"
+          ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload the setup
+        uses: actions/upload-artifact@v7
+        with:
+          name: SpokenPlayersVoicepack-Setup
+          path: out/SpokenPlayersVoicepack-Setup.exe
+          if-no-files-found: error
+          # Inno Setup has compressed it already.
+          compression-level: 0
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the setup
+        uses: actions/download-artifact@v8
+        with:
+          name: SpokenPlayersVoicepack-Setup
+
+      # The tag's release with the setup in it: made here, or the setup added to one made by hand.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          setup=SpokenPlayersVoicepack-Setup.exe
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$setup" --clobber
+          else
+            printf 'SHA-256 of `%s`: `%s`\n' "$setup" "$(sha256sum "$setup" | cut -d' ' -f1)" > notes.md
+            gh release create "$TAG" "$setup" --verify-tag --title "$TAG" --notes-file notes.md --generate-notes
+          fi
