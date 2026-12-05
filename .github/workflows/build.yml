@@ -1,9 +1,16 @@
-# Builds SpokenPlayersVoicepack-Setup.exe as README.md says to (engine, signature, installer) and keeps
-# it as the run's artifact. A tag named v... also publishes it as that tag's GitHub release.
+# Builds SpokenPlayersVoicepack-Setup.exe as README.md says to (engine, signature, installer) and
+# SpokenPlayersVoicepack-Linux.zip (wine\Build-Wine.ps1), and keeps both as the run's artifacts.
+# A tag named v... also publishes them as that tag's GitHub release.
 #
-# Every run signs the engine with a certificate made on the runner for that run, its private key
-# deleted straight after (engine\tools\Sign-Engine.ps1): the setup trusts that certificate on the PCs
-# it installs on, as one built and signed by hand does.
+# The engine's signature. Without secrets, every run signs the engine with a certificate made on the
+# runner for that run, its private key deleted straight after (engine\tools\Sign-Engine.ps1), as a
+# build signed by hand is. With these repository secrets, the publisher's own certificate signs it:
+#   SIGNING_CERTIFICATE           a code signing certificate with its private key (.pfx), in Base64:
+#                                 [Convert]::ToBase64String([IO.File]::ReadAllBytes('engine.pfx'))
+#   SIGNING_CERTIFICATE_PASSWORD  the .pfx's password (none for a .pfx without one)
+# Either way the setup trusts the signing certificate on the PCs it installs on. Pull requests never
+# get the secrets: theirs are signed with a certificate of the run. SapiFix (the Linux zip) is always
+# signed with one made for its build, which only the Wine prefix it is installed in trusts.
 name: Build
 
 on:
@@ -21,8 +28,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  setup:
-    name: Windows setup
+  build:
+    name: Setup and Linux zip
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -55,9 +62,41 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target\release\spoken_voice.dll dist\
 
-      # README, 2. The runner is an administrator, as Sign-Engine.ps1 needs.
+      # README, 2: Sign-Engine.ps1 (the runner is an administrator, as it needs), or the publisher's
+      # certificate from the secrets. That one's key is in this step only: the .pfx is never written
+      # to disk, and the key Windows keeps for it while signing goes with the certificate object.
+      # Its public part goes beside the engine, where Build-Installer.ps1 checks the signature
+      # against it, as Sign-Engine.ps1 puts its own.
       - name: Sign the engine
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File engine\tools\Sign-Engine.ps1
+        id: sign
+        env:
+          SIGNING_CERTIFICATE: ${{ github.event_name != 'pull_request' && secrets.SIGNING_CERTIFICATE || '' }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.SIGNING_CERTIFICATE_PASSWORD || '' }}
+        run: |
+          if (-not $env:SIGNING_CERTIFICATE) {
+              powershell -NoProfile -ExecutionPolicy Bypass -File engine\tools\Sign-Engine.ps1
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              "with=a certificate made for this run" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
+          }
+          $dll = (Resolve-Path engine\dist\spoken_voice.dll).Path
+          $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              [Convert]::FromBase64String($env:SIGNING_CERTIFICATE), [string]$env:SIGNING_CERTIFICATE_PASSWORD)
+          try {
+              if (-not $cert.HasPrivateKey) { throw 'SIGNING_CERTIFICATE has no private key: it must be a .pfx, in Base64' }
+              $thumbprint = $cert.Thumbprint
+              # Its status may say this PC does not trust the certificate: it need not.
+              Set-AuthenticodeSignature -FilePath $dll -Certificate $cert -HashAlgorithm SHA256 | Out-Null
+          } finally {
+              $cert.Dispose()
+          }
+          $signature = Get-AuthenticodeSignature -FilePath $dll
+          if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $thumbprint) {
+              throw "spoken_voice.dll did not get signed: $($signature.StatusMessage)"
+          }
+          Export-Certificate -Cert $signature.SignerCertificate -FilePath engine\dist\spoken_voice_engine.cer | Out-Null
+          Write-Host "signed with the publisher's certificate $thumbprint ($($signature.SignerCertificate.Subject))"
+          "with=the publisher's certificate (secret)" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       # The setup's script needs 6.6 or newer; the version is named so that a build can be repeated.
       - name: Install Inno Setup
@@ -74,52 +113,73 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File tools\Build-Installer.ps1 @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      # README, Linux, "Build it". Its .exe installs the setup lying beside it, else the published one.
+      - name: Build the Linux zip
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File wine\Build-Wine.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Summary
+        env:
+          SIGNED_WITH: ${{ steps.sign.outputs.with }}
         run: |
           $setup = Get-Item out\SpokenPlayersVoicepack-Setup.exe
+          $zip = Get-Item out\SpokenPlayersVoicepack-Linux.zip
           $signer = (Get-AuthenticodeSignature engine\dist\spoken_voice.dll).SignerCertificate
+          function Sha([IO.FileInfo]$file) { (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower() }
           @(
               '| | |'
               '|---|---|'
               "| Setup | ``$($setup.Name)``, version $($setup.VersionInfo.ProductVersion.Trim()), $([Math]::Round($setup.Length / 1MB, 1)) MB |"
-              "| SHA-256 | ``$((Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower())`` |"
-              "| Engine signed by | $($signer.Subject), thumbprint ``$($signer.Thumbprint)`` |"
+              "| SHA-256 | ``$(Sha $setup)`` |"
+              "| Engine signed with | $env:SIGNED_WITH: $($signer.Subject), thumbprint ``$($signer.Thumbprint)`` |"
+              "| Linux | ``$($zip.Name)``, $([Math]::Round($zip.Length / 1KB)) KB |"
+              "| SHA-256 | ``$(Sha $zip)`` |"
           ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
+      # Each as it is, not zipped again: the artifact has the file's name.
       - name: Upload the setup
         uses: actions/upload-artifact@v7
         with:
-          name: SpokenPlayersVoicepack-Setup
           path: out/SpokenPlayersVoicepack-Setup.exe
+          archive: false
           if-no-files-found: error
-          # Inno Setup has compressed it already.
-          compression-level: 0
+
+      - name: Upload the Linux zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/SpokenPlayersVoicepack-Linux.zip
+          archive: false
+          if-no-files-found: error
 
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: setup
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download the setup
+      - name: Download the setup and the Linux zip
         uses: actions/download-artifact@v8
         with:
-          name: SpokenPlayersVoicepack-Setup
+          merge-multiple: true
 
-      # The tag's release with the setup in it: made here, or the setup added to one made by hand.
+      - name: Checksums
+        run: sha256sum SpokenPlayersVoicepack-Setup.exe SpokenPlayersVoicepack-Linux.zip | tee SHA256SUMS
+
+      # The tag's release with both in it: made here, or both added to one made by hand.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          setup=SpokenPlayersVoicepack-Setup.exe
+          files=(SpokenPlayersVoicepack-Setup.exe SpokenPlayersVoicepack-Linux.zip)
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" "$setup" --clobber
+            gh release upload "$TAG" "${files[@]}" --clobber
           else
-            printf 'SHA-256 of `%s`: `%s`\n' "$setup" "$(sha256sum "$setup" | cut -d' ' -f1)" > notes.md
-            gh release create "$TAG" "$setup" --verify-tag --title "$TAG" --notes-file notes.md --generate-notes
+            { echo 'SHA-256:'; echo '```'; cat SHA256SUMS; echo '```'; } > notes.md
+            gh release create "$TAG" "${files[@]}" --verify-tag --title "$TAG" --notes-file notes.md --generate-notes
           fi
