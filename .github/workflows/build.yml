@@ -62,17 +62,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target\release\spoken_voice.dll dist\
 
-      - name: TEST a certificate as the secret would hold it
-        run: |
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Spoken Voice Engine (CI test)' -CertStoreLocation 'Cert:\CurrentUser\My' `
-              -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(2)
-          $pfx = Join-Path $env:RUNNER_TEMP 'test.pfx'
-          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString 'test-password' -AsPlainText -Force) | Out-Null
-          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
-          [Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx)) | Out-File (Join-Path $env:RUNNER_TEMP 'test.b64') -Encoding ascii
-          Remove-Item $pfx
-          Write-Host "test certificate $($cert.Thumbprint)"
-
       # README, 2: Sign-Engine.ps1 (the runner is an administrator, as it needs), or the publisher's
       # certificate from the secrets. That one's key is in this step only: the .pfx is never written
       # to disk, and the key Windows keeps for it while signing goes with the certificate object.
@@ -80,11 +69,10 @@ jobs:
       # against it, as Sign-Engine.ps1 puts its own.
       - name: Sign the engine
         id: sign
+        env:
+          SIGNING_CERTIFICATE: ${{ github.event_name != 'pull_request' && secrets.SIGNING_CERTIFICATE || '' }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.SIGNING_CERTIFICATE_PASSWORD || '' }}
         run: |
-          # TEST: a certificate made in the step before, in place of the secrets
-          $env:SIGNING_CERTIFICATE = Get-Content (Join-Path $env:RUNNER_TEMP 'test.b64') -Raw
-          $env:SIGNING_CERTIFICATE_PASSWORD = 'test-password'
-          Remove-Item (Join-Path $env:RUNNER_TEMP 'test.b64')
           if (-not $env:SIGNING_CERTIFICATE) {
               powershell -NoProfile -ExecutionPolicy Bypass -File engine\tools\Sign-Engine.ps1
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -176,6 +164,8 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           merge-multiple: true
+          # The Linux zip stays a zip.
+          skip-decompress: true
 
       - name: Checksums
         run: |
